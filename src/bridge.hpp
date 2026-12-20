@@ -39,6 +39,8 @@ struct BridgeStatus {
     bool latency_auto = true;
     uint32_t latency_ms = 100;
     uint32_t latency_now_ms = 0;
+    uint32_t sample_rate = 44100;
+    uint16_t bits = 16;
     uint64_t underruns = 0;
     uint64_t dropped = 0;
     uint32_t queued = 0;
@@ -60,7 +62,6 @@ public:
 
     std::string bridge_name() const;
     uint16_t http_port() const { return http_port_; }
-    void set_http_port(uint16_t port) { http_port_ = port; }
 
     bool paired() const;
     bool pair(std::string &out_token, std::string &err);
@@ -81,7 +82,11 @@ public:
     void set_volume(int value);
     void set_latency(bool auto_mode, uint32_t ms);
 
-    void push_pcm(const int16_t *interleaved, size_t frames, uint32_t sample_rate = 44100);
+    /* Reconnects to the current receiver when streaming: the format is fixed for a session. */
+    bool set_format(uint32_t sample_rate, uint32_t bits, std::string &err);
+
+    /* Applies the source gain in place. */
+    void push_audio(std::vector<float> &interleaved, uint32_t sample_rate);
     void set_capture_delay(uint32_t frames, uint32_t rate);
 
 private:
@@ -107,6 +112,8 @@ private:
     int volume_ = 34;
     bool latency_auto_ = true;
     uint32_t latency_ms_ = 100;
+    uint32_t sample_rate_ = 44100;
+    uint16_t bits_ = 16;
     std::string selected_source_;
     std::unordered_map<std::string, int> source_gains_;
     std::atomic<int> active_source_gain_{100};
@@ -120,4 +127,5 @@ private:
 };
 
 std::vector<BridgeSource> bridge_capture_sources();
-void bridge_capture_loop(Bridge &bridge, std::atomic<bool> &run, const std::string &device);
+void bridge_capture_loop(Bridge &bridge, std::atomic<bool> &run, const std::string &device,
+                         uint32_t stream_rate, uint16_t stream_bits);

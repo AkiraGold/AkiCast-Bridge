@@ -36,7 +36,7 @@ std::string default_bridge_name()
     return "AkiCast-Bridge";
 }
 
-} // namespace
+}
 
 Bridge::Bridge(std::string data_dir) : data_dir_(std::move(data_dir))
 {
@@ -83,6 +83,8 @@ Bridge::Bridge(std::string data_dir) : data_dir_(std::move(data_dir))
     akicast_config_init(&cfg);
     cfg.user = this;
     cfg.on_event = &Bridge::on_event;
+    cfg.sample_rate = sample_rate_;
+    cfg.bits_per_sample = bits_;
     ctx_ = akicast_create(&cfg);
     if (!ctx_)
         throw std::runtime_error("akicast_create failed");
@@ -175,6 +177,8 @@ BridgeStatus Bridge::status() const
     st.volume = volume_;
     st.latency_auto = latency_auto_;
     st.latency_ms = latency_ms_;
+    st.sample_rate = sample_rate_;
+    st.bits = bits_;
     st.error = error_;
     st.phase = phase_;
     if (const uint32_t rate = capture_rate_.load(std::memory_order_relaxed); rate > 0)
@@ -327,7 +331,8 @@ bool Bridge::connect(const std::string &host, uint16_t port, std::string &err)
         if (rc != 0) {
             std::lock_guard lock(mu_);
             phase_ = "error";
-            error_ = "connect failed";
+            if (error_.empty()) // the lib event usually carries the reason
+                error_ = "connect failed";
             connected_ = false;
             return;
         }
@@ -389,25 +394,58 @@ void Bridge::set_latency(bool auto_mode, uint32_t ms)
         akicast_set_latency_ms(ctx_, latency_ms_);
 }
 
-void Bridge::push_pcm(const int16_t *interleaved, size_t frames, uint32_t sample_rate)
+bool Bridge::set_format(uint32_t sample_rate, uint32_t bits, std::string &err)
 {
-    if (!ctx_ || !connected_)
+    if ((sample_rate != 44100 && sample_rate != 48000) || (bits != 16 && bits != 24)) {
+        err = "rate must be 44100 or 48000 and bits 16 or 24";
+        return false;
+    }
+    std::string host;
+    uint16_t port = 0;
+    {
+        std::lock_guard lock(mu_);
+        if (sample_rate == sample_rate_ && bits == bits_) {
+            err.clear();
+            return true;
+        }
+        if (phase_ == "connecting") {
+            err = "still connecting";
+            return false;
+        }
+        if (connected_) {
+            host = receiver_host_;
+            port = receiver_port_;
+        }
+    }
+    if (!host.empty())
+        disconnect();
+    {
+        std::lock_guard lock(mu_);
+        if (!ctx_ || akicast_set_format(ctx_, sample_rate, static_cast<uint16_t>(bits)) != 0) {
+            err = "could not change the stream format";
+            return false;
+        }
+        sample_rate_ = sample_rate;
+        bits_ = static_cast<uint16_t>(bits);
+        std::ofstream(data_dir_ + "/format", std::ios::trunc) << sample_rate_ << ' ' << bits_ << '\n';
+    }
+    err.clear();
+    return host.empty() || connect(host, port, err);
+}
+
+void Bridge::push_audio(std::vector<float> &interleaved, uint32_t sample_rate)
+{
+    if (!ctx_ || !connected_ || interleaved.empty())
         return;
     const int gain = active_source_gain_.load();
-    int result = 0;
-    if (gain == 100) {
-        result = akicast_push_pcm_rate(ctx_, interleaved, frames, sample_rate);
-    } else {
-        thread_local std::vector<int16_t> scaled;
-        scaled.resize(frames * 2);
-        for (size_t i = 0; i < scaled.size(); ++i) {
-            const int32_t sample = static_cast<int32_t>(interleaved[i]) * gain / 100;
-            scaled[i] = static_cast<int16_t>(std::clamp(sample, -32768, 32767));
-        }
-        result = akicast_push_pcm_rate(ctx_, scaled.data(), frames, sample_rate);
+    if (gain != 100) {
+        const float scale = static_cast<float>(gain) / 100.0f;
+        for (float &sample : interleaved)
+            sample *= scale;
     }
+    const int result = akicast_push_f32_rate(ctx_, interleaved.data(), interleaved.size() / 2, sample_rate);
     if (result < 0)
-        std::fprintf(stderr, "akicast_push_pcm_rate failed for %u Hz input: %d\n", sample_rate, result);
+        std::fprintf(stderr, "akicast_push_f32_rate failed for %u Hz input: %d\n", sample_rate, result);
 }
 
 void Bridge::load_or_init_state()
@@ -419,6 +457,14 @@ void Bridge::load_or_init_state()
         std::getline(in, token_);
         while (!token_.empty() && (token_.back() == '\n' || token_.back() == '\r'))
             token_.pop_back();
+    }
+
+    uint32_t rate = 0;
+    uint16_t bits = 0;
+    if (std::ifstream(data_dir_ + "/format") >> rate >> bits && (rate == 44100 || rate == 48000) &&
+        (bits == 16 || bits == 24)) {
+        sample_rate_ = rate;
+        bits_ = bits;
     }
 }
 
@@ -433,11 +479,15 @@ void Bridge::save_token() const
 void Bridge::start_capture()
 {
     std::string source_id;
+    uint32_t rate = 0;
+    uint16_t bits = 0;
     {
         std::lock_guard lock(mu_);
         if (!connected_)
             return;
         source_id = selected_source_;
+        rate = sample_rate_;
+        bits = bits_;
     }
     const auto available_sources = sources();
     const auto source = std::find_if(available_sources.begin(), available_sources.end(),
@@ -455,8 +505,8 @@ void Bridge::start_capture()
         capture_thread_.join();
     capture_run_ = true;
     const std::string device = source->device;
-    capture_thread_ = std::thread([this, device]() {
-        bridge_capture_loop(*this, capture_run_, device);
+    capture_thread_ = std::thread([this, device, rate, bits]() {
+        bridge_capture_loop(*this, capture_run_, device, rate, bits);
     });
 }
 

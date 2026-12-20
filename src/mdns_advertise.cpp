@@ -57,7 +57,7 @@ std::string sanitize_instance(std::string name)
     return name;
 }
 
-} // namespace
+}
 
 MdnsAdvertiser::MdnsAdvertiser(std::string instance_name, uint16_t port, bool paired)
     : instance_name_(sanitize_instance(std::move(instance_name))), port_(port), paired_(paired)

@@ -18,7 +18,7 @@ void on_signal(int)
 {
     g_run = false;
 }
-} // namespace
+}
 
 int main(int argc, char **argv)
 {

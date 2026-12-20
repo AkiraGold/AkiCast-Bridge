@@ -5,7 +5,7 @@ Headless ALSA capture → AirPlay bridge for Linux (Mac mini / Debian). Captures
 ## What it does
 
 - Discovers ALSA capture PCMs and advertises only detected inputs (or a built-in test tone without ALSA)
-- Passes the negotiated ALSA rate to AkiCast-lib, which resamples to the AirPlay 44.1 kHz output rate
+- Stream format 44.1 or 48 kHz, 16 or 24-bit. Capture opens at the stream rate (32-bit samples for 24-bit streams); AkiCast-lib resamples only if the hardware negotiates another rate
 - Enables the selected capture control and sets its hardware gain to 0 dB when supported
 - Applies per-input software gain from AkiCast Win
 - AirPlay connect / disconnect, volume, latency (auto / fixed)
@@ -45,7 +45,7 @@ docker run -d --name akicast-bridge --restart unless-stopped \
   akicast-bridge:latest
 ```
 
-The bind-mounted `data/` folder holds the pairing token. Keep it when you recreate the container, or the paired AkiCast Win will need to pair again.
+The bind-mounted `data/` folder holds the pairing token and the stream format. Keep it when you recreate the container, or the paired AkiCast Win will need to pair again.
 
 Env: `AKICAST_BRIDGE_NAME`, `AKICAST_BRIDGE_PORT`, `AKICAST_BRIDGE_ALSA_DEVICE` (selects a discovered device), `AKICAST_BRIDGE_UNPAIR=1`.
 
@@ -78,14 +78,15 @@ sudo ufw allow from 10.0.0.0/24 to any port 7411 proto tcp comment 'AkiCast Brid
 | POST | `/v1/disconnect` | Stop stream |
 | POST | `/v1/volume` | `{ "value": 0–100 }` |
 | POST | `/v1/latency` | `{ "auto": true }` or `{ "auto": false, "ms": N }` |
+| POST | `/v1/format` | `{ "rate": 44100\|48000, "bits": 16\|24 }`; reconnects if streaming, remembered across restarts |
 
 **Latency fields in `/v1/status`**
 
 - `latency_now_ms`: the receiver-side setting in use (AirPlay timing offset), not a measured buffer.
 - `capture_ms`: measured ALSA capture delay (the period just read plus frames still queued in ALSA), smoothed.
-- `queued`: frames waiting in the library's send queue (44.1 kHz stereo; ÷ 44.1 for ms).
+- `queued`: frames waiting in the library's send queue, at `sample_rate`.
 
-The Bridge's own share is `capture_ms + queued / 44.1`. That's the same method AkiCast Win uses in Bridge mode. The HomePod's output delay isn't measured by either side.
+The Bridge's own share is `capture_ms + queued × 1000 / sample_rate`. That's the same method AkiCast Win uses in Bridge mode. The HomePod's output delay isn't measured by either side.
 
 ## Scripts
 
@@ -107,6 +108,10 @@ third_party/httplib.h
 Dockerfile
 scripts/docker-build.sh stages lib + sources into a clean build context
 ```
+
+## Disclaimer
+
+AkiCast is an independent, unofficial project. It is not affiliated with, endorsed by, or sponsored by Apple Inc. AirPlay, HomePod, Apple TV and HomeKit are trademarks of Apple Inc., used here only to describe compatibility with those products. The software is provided as is, without warranty. Use it only with devices and networks you own or are authorised to use.
 
 ## License
 

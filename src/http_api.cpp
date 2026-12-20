@@ -84,6 +84,8 @@ std::string status_json(const BridgeStatus &st)
       << "\"latency_auto\":" << (st.latency_auto ? "true" : "false") << ","
       << "\"latency_ms\":" << st.latency_ms << ","
       << "\"latency_now_ms\":" << st.latency_now_ms << ","
+      << "\"sample_rate\":" << st.sample_rate << ","
+      << "\"bits\":" << st.bits << ","
       << "\"underruns\":" << st.underruns << ","
       << "\"dropped\":" << st.dropped << ","
       << "\"queued\":" << st.queued << ","
@@ -151,7 +153,7 @@ bool json_get_bool(const std::string &body, const char *key, bool &out)
     return false;
 }
 
-} // namespace
+}
 
 HttpApi::HttpApi(Bridge &bridge) : bridge_(bridge) {}
 
@@ -323,6 +325,21 @@ bool HttpApi::start(uint16_t port)
         json_get_bool(req.body, "auto", auto_mode);
         json_get_int(req.body, "ms", ms);
         bridge_.set_latency(auto_mode, static_cast<uint32_t>(ms));
+        res.set_content(R"({"ok":true})", "application/json");
+    });
+
+    svr->Post("/v1/format", [this](const httplib::Request &req, httplib::Response &res) {
+        if (!require_auth(bridge_, req, res))
+            return;
+        long rate = 0;
+        long bits = 0;
+        std::string err = "rate and bits required";
+        if (!json_get_int(req.body, "rate", rate) || !json_get_int(req.body, "bits", bits) || rate < 0 ||
+            bits < 0 || !bridge_.set_format(static_cast<uint32_t>(rate), static_cast<uint32_t>(bits), err)) {
+            res.status = 400;
+            res.set_content(std::string("{\"error\":\"") + json_escape(err) + "\"}", "application/json");
+            return;
+        }
         res.set_content(R"({"ok":true})", "application/json");
     });
 
