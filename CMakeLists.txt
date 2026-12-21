@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.19)
-project(akicast_bridge VERSION 0.1.3 LANGUAGES CXX)
+project(akicast_bridge VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,6 +22,8 @@ add_subdirectory("${AKICAST_LIB_DIR}" "${CMAKE_BINARY_DIR}/akicast-lib")
 add_executable(akicast_bridge
   src/main.cpp
   src/bridge.cpp
+  src/pairing.cpp
+  src/input_mixer.cpp
   src/http_api.cpp
   src/alsa_capture.cpp
   src/mdns_advertise.cpp
@@ -51,5 +53,15 @@ if(MSVC)
 else()
   target_compile_options(akicast_bridge PRIVATE -Wall -Wextra -Wpedantic)
 endif()
+
+enable_testing()
+add_executable(akicast_bridge_pairing_test EXCLUDE_FROM_ALL tests/pairing_test.cpp src/pairing.cpp)
+target_include_directories(akicast_bridge_pairing_test PRIVATE src)
+target_link_libraries(akicast_bridge_pairing_test PRIVATE OpenSSL::Crypto Threads::Threads)
+add_test(NAME pairing COMMAND akicast_bridge_pairing_test)
+add_executable(akicast_bridge_input_mixer_test EXCLUDE_FROM_ALL tests/input_mixer_test.cpp src/input_mixer.cpp)
+target_include_directories(akicast_bridge_input_mixer_test PRIVATE src "${AKICAST_LIB_DIR}/include")
+target_link_libraries(akicast_bridge_input_mixer_test PRIVATE akicast::akicast OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+add_test(NAME input_mixer COMMAND akicast_bridge_input_mixer_test)
 
 install(TARGETS akicast_bridge RUNTIME DESTINATION bin)

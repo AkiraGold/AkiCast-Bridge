@@ -30,7 +30,7 @@ int main(int argc, char **argv)
             std::fprintf(stderr,
                          "Usage: %s [--data-dir DIR]\n"
                          "Env: AKICAST_BRIDGE_NAME, AKICAST_BRIDGE_PORT, AKICAST_BRIDGE_ALSA_DEVICE,\n"
-                         "     AKICAST_BRIDGE_UNPAIR=1\n",
+                         "     AKICAST_BRIDGE_OPEN_PAIRING=1 (first device pairs without a code)\n",
                          argv[0]);
             return 0;
         }
@@ -52,15 +52,18 @@ int main(int argc, char **argv)
             return 1;
         }
 
-        MdnsAdvertiser mdns(bridge.bridge_name(), bridge.http_port(), bridge.paired());
+        MdnsAdvertiser mdns(bridge.bridge_name(), bridge.http_port(), !bridge.pairing().empty());
         mdns.start();
-        std::fprintf(stderr, "AkiCast Bridge '%s' on port %u (paired=%s) lib %s\n",
+        std::fprintf(stderr, "AkiCast Bridge '%s' on port %u (%zu paired) lib %s\n",
                      bridge.bridge_name().c_str(), static_cast<unsigned>(bridge.http_port()),
-                     bridge.paired() ? "yes" : "no",
+                     bridge.pairing().devices().size(),
                      bridge.status().lib_version.c_str());
 
+        if (bridge.pairing().open())
+            std::fprintf(stderr, "nothing paired yet: for 5 minutes the first app can pair without a code\n");
+
         while (g_run) {
-            mdns.set_paired(bridge.paired());
+            mdns.set_paired(!bridge.pairing().empty());
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
 

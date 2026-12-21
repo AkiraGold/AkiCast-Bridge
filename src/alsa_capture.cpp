@@ -161,11 +161,12 @@ std::vector<BridgeSource> bridge_capture_sources()
     return sources;
 }
 
-void bridge_capture_loop(Bridge &bridge, std::atomic<bool> &run, const std::string &device,
+void bridge_capture_loop(Bridge &bridge, std::atomic<bool> &run, const BridgeSource &source,
                          uint32_t stream_rate, uint16_t stream_bits)
 {
+    const std::string &device = source.device;
     snd_pcm_t *pcm = nullptr;
-    int err = snd_pcm_open(&pcm, device.c_str(), SND_PCM_STREAM_CAPTURE, 0);
+    int err = snd_pcm_open(&pcm, device.c_str(), SND_PCM_STREAM_CAPTURE, SND_PCM_NONBLOCK);
     if (err < 0) {
         std::fprintf(stderr, "alsa open %s failed: %s\n", device.c_str(), snd_strerror(err));
         return;
@@ -226,8 +227,8 @@ void bridge_capture_loop(Bridge &bridge, std::atomic<bool> &run, const std::stri
     period = actual_period;
     snd_pcm_uframes_t actual_buffer = 0;
     snd_pcm_hw_params_get_buffer_size(hw, &actual_buffer);
-    if ((err = snd_pcm_prepare(pcm)) < 0) {
-        std::fprintf(stderr, "alsa prepare %s failed: %s\n", device.c_str(), snd_strerror(err));
+    if ((err = snd_pcm_prepare(pcm)) < 0 || (err = snd_pcm_start(pcm)) < 0) {
+        std::fprintf(stderr, "alsa start %s failed: %s\n", device.c_str(), snd_strerror(err));
         snd_pcm_close(pcm);
         return;
     }
@@ -236,16 +237,28 @@ void bridge_capture_loop(Bridge &bridge, std::atomic<bool> &run, const std::stri
     std::vector<int32_t> wide_buf(wide ? static_cast<size_t>(period) * 2 : 0);
     void *buf = wide ? static_cast<void *>(wide_buf.data()) : static_cast<void *>(narrow_buf.data());
     std::vector<float> samples;
-    std::fprintf(stderr, "alsa capture started device rate=%u bits=%d period=%lu buffer=%lu frames\n", rate,
+    std::fprintf(stderr, "alsa capture started %s rate=%u bits=%d period=%lu buffer=%lu frames\n",
+                 source.id.c_str(), rate,
                  wide ? 32 : 16,
                  static_cast<unsigned long>(period), static_cast<unsigned long>(actual_buffer));
     double delay_ema = 0.0;
 
-    while (run.load()) {
-        const snd_pcm_sframes_t got = snd_pcm_readi(pcm, buf, period);
+    while (run.load() && bridge.connected()) {
+        // Waits with a limit: an input without a signal may never deliver, and must still be able to stop.
+        const int ready = snd_pcm_wait(pcm, 100);
+        if (ready == 0)
+            continue;
+        const snd_pcm_sframes_t got = ready < 0 ? ready : snd_pcm_readi(pcm, buf, period);
+        if (got == -EAGAIN)
+            continue;
         if (got == -EPIPE) {
             snd_pcm_prepare(pcm);
+            snd_pcm_start(pcm);
             continue;
+        }
+        if (got == -ENODEV) {
+            std::fprintf(stderr, "alsa %s was unplugged\n", source.id.c_str());
+            break;
         }
         if (got < 0) {
             std::fprintf(stderr, "alsa read: %s\n", snd_strerror(static_cast<int>(got)));
@@ -257,10 +270,10 @@ void bridge_capture_loop(Bridge &bridge, std::atomic<bool> &run, const std::stri
             for (size_t i = 0; i < samples.size(); ++i)
                 samples[i] = wide ? static_cast<float>(wide_buf[i]) / 2147483648.0f
                                   : static_cast<float>(narrow_buf[i]) / 32768.0f;
-            bridge.push_audio(samples, rate);
+            const bool leading = bridge.push_input(source.id, samples, rate);
             // Delay = the period just read plus frames ALSA still holds.
             snd_pcm_sframes_t pending = 0;
-            if (snd_pcm_delay(pcm, &pending) == 0 && pending >= 0) {
+            if (leading && snd_pcm_delay(pcm, &pending) == 0 && pending >= 0) {
                 const double total = static_cast<double>(got) + static_cast<double>(pending);
                 delay_ema = delay_ema == 0.0 ? total : delay_ema + (total - delay_ema) / 16.0;
                 bridge.set_capture_delay(static_cast<uint32_t>(delay_ema + 0.5), rate);
@@ -268,7 +281,6 @@ void bridge_capture_loop(Bridge &bridge, std::atomic<bool> &run, const std::stri
         }
     }
 
-    bridge.set_capture_delay(0, 0);
     snd_pcm_close(pcm);
 }
 
@@ -279,7 +291,7 @@ std::vector<BridgeSource> bridge_capture_sources()
     return {{"test-tone", "Built-in test tone", ""}};
 }
 
-void bridge_capture_loop(Bridge &bridge, std::atomic<bool> &run, const std::string &,
+void bridge_capture_loop(Bridge &bridge, std::atomic<bool> &run, const BridgeSource &source,
                          uint32_t stream_rate, uint16_t)
 {
     std::fprintf(stderr, "alsa unavailable — using sine capture fallback\n");
@@ -288,7 +300,7 @@ void bridge_capture_loop(Bridge &bridge, std::atomic<bool> &run, const std::stri
     std::vector<float> buf(352 * 2);
     auto start = std::chrono::steady_clock::now();
     size_t sent = 0;
-    while (run.load()) {
+    while (run.load() && bridge.connected()) {
         for (int i = 0; i < 352; ++i) {
             const auto s = static_cast<float>(std::sin(angle) * 0.15);
             buf[static_cast<size_t>(2 * i)] = s;
@@ -297,7 +309,7 @@ void bridge_capture_loop(Bridge &bridge, std::atomic<bool> &run, const std::stri
             if (angle > 2.0 * M_PI)
                 angle -= 2.0 * M_PI;
         }
-        bridge.push_audio(buf, stream_rate);
+        bridge.push_input(source.id, buf, stream_rate);
         sent += 352;
         const auto due = start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                      std::chrono::duration<double>(static_cast<double>(sent) / stream_rate));

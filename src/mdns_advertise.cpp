@@ -46,6 +46,22 @@ void write_name(std::vector<uint8_t> &b, const std::string &dotted)
     b.push_back(0);
 }
 
+/* The address other devices reach this machine on: the one multicast leaves from. */
+in_addr lan_address()
+{
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(kPort);
+    inet_pton(AF_INET, kGroup, &addr.sin_addr);
+    socklen_t len = sizeof(addr);
+    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    const bool ok = fd >= 0 && ::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0 &&
+                    getsockname(fd, reinterpret_cast<sockaddr *>(&addr), &len) == 0;
+    if (fd >= 0)
+        ::close(fd);
+    return ok ? addr.sin_addr : in_addr{};
+}
+
 std::string sanitize_instance(std::string name)
 {
     for (char &c : name) {
@@ -124,12 +140,15 @@ void MdnsAdvertiser::send_announce(bool goodbye)
     const std::string full = instance_name_ + "." + service;
     const std::string host = instance_name_ + ".local";
     const uint32_t ttl = goodbye ? 0 : 120;
+    const in_addr address = lan_address();
+    if (address.s_addr == 0)
+        return;
 
     std::vector<uint8_t> pkt;
     write_u16(pkt, 0);
     write_u16(pkt, 0x8400); // response, AA
     write_u16(pkt, 0);
-    write_u16(pkt, 3); // PTR + SRV + TXT
+    write_u16(pkt, 4); // PTR + SRV + TXT + A
     write_u16(pkt, 0);
     write_u16(pkt, 0);
 
@@ -169,6 +188,14 @@ void MdnsAdvertiser::send_announce(bool goodbye)
     write_u16(pkt, static_cast<uint16_t>(txt.size()));
     pkt.insert(pkt.end(), txt.begin(), txt.end());
 
+    write_name(pkt, host);
+    write_u16(pkt, 1); // A
+    write_u16(pkt, 1);
+    write_u32(pkt, ttl);
+    write_u16(pkt, sizeof(address));
+    const auto *octets = reinterpret_cast<const uint8_t *>(&address);
+    pkt.insert(pkt.end(), octets, octets + sizeof(address));
+
     sockaddr_in dst{};
     dst.sin_family = AF_INET;
     dst.sin_port = htons(kPort);
@@ -178,11 +205,14 @@ void MdnsAdvertiser::send_announce(bool goodbye)
 
 void MdnsAdvertiser::loop()
 {
-    send_announce(false);
     auto next = std::chrono::steady_clock::now();
     while (run_) {
         const auto now = std::chrono::steady_clock::now();
         if (now >= next) {
+            // Repeated because the network may come up, or change, after the Bridge starts.
+            ip_mreq group{};
+            inet_pton(AF_INET, kGroup, &group.imr_multiaddr);
+            setsockopt(fd_, IPPROTO_IP, IP_ADD_MEMBERSHIP, &group, sizeof(group));
             send_announce(false);
             next = now + std::chrono::seconds(30);
         }
@@ -195,7 +225,10 @@ void MdnsAdvertiser::loop()
             sockaddr_in src{};
             socklen_t sl = sizeof(src);
             const ssize_t n = recvfrom(fd_, buf, sizeof(buf), 0, reinterpret_cast<sockaddr *>(&src), &sl);
-            if (n > 12)
+            const std::string packet(reinterpret_cast<char *>(buf), n > 0 ? static_cast<size_t>(n) : 0);
+            const bool query = n > 12 && (buf[2] & 0x80) == 0;
+            if (query && (packet.find("_akicast-bridge") != std::string::npos ||
+                          packet.find(instance_name_) != std::string::npos))
                 send_announce(false);
         }
     }

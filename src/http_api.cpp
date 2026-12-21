@@ -2,6 +2,8 @@
 
 #include "httplib.h"
 
+#include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -53,17 +55,24 @@ std::string bearer_token(const httplib::Request &req)
 
 bool require_auth(Bridge &bridge, const httplib::Request &req, httplib::Response &res)
 {
-    if (!bridge.paired()) {
-        res.status = 401;
-        res.set_content(R"({"error":"not paired"})", "application/json");
-        return false;
-    }
-    if (!bridge.check_token(bearer_token(req))) {
+    if (bridge.pairing().device_for(bearer_token(req)).empty()) {
         res.status = 401;
         res.set_content(R"({"error":"unauthorized"})", "application/json");
         return false;
     }
     return true;
+}
+
+std::string inputs_json(const std::vector<BridgeInput> &inputs)
+{
+    std::string out = "[";
+    for (const auto &input : inputs) {
+        if (out.size() > 1)
+            out += ',';
+        out += "{\"id\":\"" + json_escape(input.id) + "\",\"gain\":" + std::to_string(input.gain) +
+               ",\"enabled\":" + (input.enabled ? "true" : "false") + "}";
+    }
+    return out + "]";
 }
 
 std::string status_json(const BridgeStatus &st)
@@ -74,8 +83,7 @@ std::string status_json(const BridgeStatus &st)
       << "\"bridge_name\":\"" << json_escape(st.bridge_name) << "\","
       << "\"lib_version\":\"" << json_escape(st.lib_version) << "\","
       << "\"version\":\"" << json_escape(st.version) << "\","
-      << "\"paired\":" << (st.paired ? "true" : "false") << ","
-      << "\"selected_source\":\"" << json_escape(st.selected_source) << "\","
+      << "\"inputs\":" << inputs_json(st.inputs) << ","
       << "\"receiver_name\":\"" << json_escape(st.receiver_name) << "\","
       << "\"receiver_host\":\"" << json_escape(st.receiver_host) << "\","
       << "\"receiver_port\":" << st.receiver_port << ","
@@ -95,6 +103,26 @@ std::string status_json(const BridgeStatus &st)
     return o.str();
 }
 
+bool json_hex4(const std::string &s, size_t pos, uint32_t &out)
+{
+    if (pos + 4 > s.size())
+        return false;
+    const auto r = std::from_chars(s.data() + pos, s.data() + pos + 4, out, 16);
+    return r.ec == std::errc{} && r.ptr == s.data() + pos + 4;
+}
+
+void append_utf8(std::string &out, uint32_t c)
+{
+    if (c < 0x80) {
+        out += static_cast<char>(c);
+        return;
+    }
+    const int extra = c < 0x800 ? 1 : c < 0x10000 ? 2 : 3;
+    out += static_cast<char>((0xff00 >> (extra + 1) & 0xff) | c >> (6 * extra));
+    for (int i = extra - 1; i >= 0; --i)
+        out += static_cast<char>(0x80 | (c >> (6 * i) & 0x3f));
+}
+
 bool json_get_string(const std::string &body, const char *key, std::string &out)
 {
     const std::string pat = std::string("\"") + key + "\"";
@@ -107,11 +135,43 @@ bool json_get_string(const std::string &body, const char *key, std::string &out)
     pos = body.find('"', pos);
     if (pos == std::string::npos)
         return false;
-    const auto end = body.find('"', pos + 1);
-    if (end == std::string::npos)
-        return false;
-    out = body.substr(pos + 1, end - pos - 1);
-    return true;
+    out.clear();
+    for (size_t i = pos + 1; i < body.size(); ++i) {
+        if (body[i] == '"')
+            return true;
+        if (body[i] != '\\') {
+            out += body[i];
+            continue;
+        }
+        if (++i >= body.size())
+            return false;
+        switch (body[i]) {
+        case 'n':
+        case 'r':
+        case 't':
+        case 'b':
+        case 'f':
+            out += ' ';
+            break;
+        case 'u': {
+            uint32_t c = 0;
+            if (!json_hex4(body, i + 1, c))
+                return false;
+            i += 4;
+            uint32_t low = 0;
+            if (c >= 0xd800 && c < 0xdc00 && body.compare(i + 1, 2, "\\u") == 0 && json_hex4(body, i + 3, low) &&
+                low >= 0xdc00 && low < 0xe000) {
+                c = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00);
+                i += 6;
+            }
+            append_utf8(out, c >= 0xd800 && c < 0xe000 ? 0xfffd : c);
+            break;
+        }
+        default:
+            out += body[i];
+        }
+    }
+    return false;
 }
 
 bool json_get_int(const std::string &body, const char *key, long &out)
@@ -173,22 +233,60 @@ bool HttpApi::start(uint16_t port)
         res.set_content(R"({"ok":true})", "application/json");
     });
 
-    svr->Post("/v1/pair", [this](const httplib::Request &, httplib::Response &res) {
-        std::string token, err;
-        if (!bridge_.pair(token, err)) {
-            res.status = 409;
+    svr->Post("/v1/pair", [this](const httplib::Request &req, httplib::Response &res) {
+        if (req.has_header("Origin")) { // only browsers send it: a website must not be able to pair
+            res.status = 403;
+            res.set_content(R"({"error":"Pair from an AkiCast app."})", "application/json");
+            return;
+        }
+        std::string code, name, token, err;
+        json_get_string(req.body, "code", code);
+        json_get_string(req.body, "name", name);
+        if (!bridge_.pairing().pair(code, name, token, err)) {
+            res.status = 403;
             res.set_content(std::string("{\"error\":\"") + json_escape(err) + "\"}", "application/json");
             return;
         }
-        res.set_content(std::string("{\"token\":\"") + json_escape(token) + "\",\"bridge_name\":\"" +
+        res.set_content(std::string("{\"token\":\"") + token + "\",\"bridge_name\":\"" +
                             json_escape(bridge_.bridge_name()) + "\"}",
                         "application/json");
     });
 
-    svr->Post("/v1/unpair", [this](const httplib::Request &req, httplib::Response &res) {
+    svr->Post("/v1/pair/code", [this](const httplib::Request &req, httplib::Response &res) {
         if (!require_auth(bridge_, req, res))
             return;
-        bridge_.unpair();
+        const std::string code = bridge_.pairing().new_code();
+        res.set_content("{\"code\":\"" + code + "\",\"expires_s\":" +
+                            std::to_string(bridge_.pairing().code_lifetime().count()) + "}",
+                        "application/json");
+    });
+
+    svr->Get("/v1/devices", [this](const httplib::Request &req, httplib::Response &res) {
+        if (!require_auth(bridge_, req, res))
+            return;
+        const std::string self = bridge_.pairing().device_for(bearer_token(req));
+        std::ostringstream o;
+        o << "[";
+        bool first = true;
+        for (const auto &d : bridge_.pairing().devices()) {
+            if (!first)
+                o << ",";
+            first = false;
+            o << "{\"id\":\"" << json_escape(d.id) << "\",\"name\":\"" << json_escape(d.name)
+              << "\",\"current\":" << (d.id == self ? "true" : "false") << "}";
+        }
+        o << "]";
+        res.set_content(o.str(), "application/json");
+    });
+
+    svr->Delete("/v1/devices/:id", [this](const httplib::Request &req, httplib::Response &res) {
+        if (!require_auth(bridge_, req, res))
+            return;
+        if (!bridge_.pairing().remove(req.path_params.at("id"))) {
+            res.status = 404;
+            res.set_content(R"({"error":"device not found"})", "application/json");
+            return;
+        }
         res.set_content(R"({"ok":true})", "application/json");
     });
 
@@ -214,12 +312,17 @@ bool HttpApi::start(uint16_t port)
         res.set_content(o.str(), "application/json");
     });
 
-    svr->Post("/v1/sources/:id/select", [this](const httplib::Request &req, httplib::Response &res) {
+    svr->Post("/v1/inputs/:id", [this](const httplib::Request &req, httplib::Response &res) {
         if (!require_auth(bridge_, req, res))
             return;
+        BridgeInputChange change;
+        if (long gain = 0; json_get_int(req.body, "gain", gain))
+            change.gain = static_cast<int>(std::clamp(gain, -1L, 101L));
+        if (bool enabled = false; json_get_bool(req.body, "enabled", enabled))
+            change.enabled = enabled;
+        json_get_string(req.body, "replaces", change.replaces);
         std::string err;
-        const std::string id = req.path_params.at("id");
-        if (!bridge_.select_source(id, err)) {
+        if (!bridge_.set_input(req.path_params.at("id"), change, err)) {
             res.status = 400;
             res.set_content(std::string("{\"error\":\"") + json_escape(err) + "\"}", "application/json");
             return;
@@ -227,21 +330,10 @@ bool HttpApi::start(uint16_t port)
         res.set_content(R"({"ok":true})", "application/json");
     });
 
-    svr->Post("/v1/sources/:id/gain", [this](const httplib::Request &req, httplib::Response &res) {
+    svr->Delete("/v1/inputs/:id", [this](const httplib::Request &req, httplib::Response &res) {
         if (!require_auth(bridge_, req, res))
             return;
-        long value = 0;
-        if (!json_get_int(req.body, "value", value) || value < 0 || value > 100) {
-            res.status = 400;
-            res.set_content(R"({"error":"value must be between 0 and 100"})", "application/json");
-            return;
-        }
-        std::string err;
-        if (!bridge_.set_source_gain(req.path_params.at("id"), static_cast<int>(value), err)) {
-            res.status = 400;
-            res.set_content(std::string("{\"error\":\"") + json_escape(err) + "\"}", "application/json");
-            return;
-        }
+        bridge_.remove_input(req.path_params.at("id"));
         res.set_content(R"({"ok":true})", "application/json");
     });
 

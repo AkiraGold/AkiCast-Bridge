@@ -1,3 +1,3 @@
 #pragma once
 
-inline constexpr const char *kBridgeVersion = "0.1.3";
+inline constexpr const char *kBridgeVersion = "0.2.0";

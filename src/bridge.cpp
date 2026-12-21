@@ -5,28 +5,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <random>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
-
-std::string random_token_hex(size_t bytes)
-{
-    std::random_device rd;
-    std::mt19937_64 gen(rd());
-    std::uniform_int_distribution<int> dist(0, 255);
-    static const char *kHex = "0123456789abcdef";
-    std::string out;
-    out.resize(bytes * 2);
-    for (size_t i = 0; i < bytes; ++i) {
-        const int v = dist(gen);
-        out[i * 2] = kHex[(v >> 4) & 0xf];
-        out[i * 2 + 1] = kHex[v & 0xf];
-    }
-    return out;
-}
 
 std::string default_bridge_name()
 {
@@ -36,9 +19,16 @@ std::string default_bridge_name()
     return "AkiCast-Bridge";
 }
 
+bool open_pairing()
+{
+    const char *v = std::getenv("AKICAST_BRIDGE_OPEN_PAIRING");
+    return v && v[0] == '1';
 }
 
-Bridge::Bridge(std::string data_dir) : data_dir_(std::move(data_dir))
+}
+
+Bridge::Bridge(std::string data_dir) : data_dir_(std::move(data_dir)),
+      pairing_(data_dir_ + "/devices", open_pairing() ? std::chrono::minutes(5) : std::chrono::minutes(0))
 {
     if (const char *n = std::getenv("AKICAST_BRIDGE_NAME")) {
         if (n[0])
@@ -62,22 +52,12 @@ Bridge::Bridge(std::string data_dir) : data_dir_(std::move(data_dir))
                                                  return source.device == device;
                                              });
         if (configured != available_sources.end())
-            selected_source_ = configured->id;
+            inputs_ = {{configured->id}};
         else
             std::fprintf(stderr, "configured ALSA input %s is unavailable\n", device);
     }
-    if (selected_source_.empty() && !available_sources.empty())
-        selected_source_ = available_sources.front().id;
-    if (!selected_source_.empty()) {
-        const auto gain = source_gains_.find(selected_source_);
-        if (gain != source_gains_.end())
-            active_source_gain_ = gain->second;
-    }
-
-    if (const char *u = std::getenv("AKICAST_BRIDGE_UNPAIR")) {
-        if (u[0] == '1')
-            unpair();
-    }
+    if (inputs_.empty() && !available_sources.empty())
+        inputs_ = {{available_sources.front().id}};
 
     akicast_config cfg;
     akicast_config_init(&cfg);
@@ -113,47 +93,13 @@ bool Bridge::start_http_ready()
 void Bridge::shutdown()
 {
     disconnect();
-    stop_capture();
+    stop_captures();
 }
 
 std::string Bridge::bridge_name() const
 {
     std::lock_guard lock(mu_);
     return bridge_name_;
-}
-
-bool Bridge::paired() const
-{
-    std::lock_guard lock(mu_);
-    return !token_.empty();
-}
-
-bool Bridge::pair(std::string &out_token, std::string &err)
-{
-    std::lock_guard lock(mu_);
-    if (!token_.empty()) {
-        err = "already paired";
-        return false;
-    }
-    token_ = random_token_hex(24);
-    save_token();
-    out_token = token_;
-    err.clear();
-    return true;
-}
-
-bool Bridge::check_token(const std::string &token) const
-{
-    std::lock_guard lock(mu_);
-    return !token_.empty() && !token.empty() && token_ == token;
-}
-
-void Bridge::unpair()
-{
-    std::lock_guard lock(mu_);
-    token_.clear();
-    const std::string path = data_dir_ + "/token";
-    std::remove(path.c_str());
 }
 
 void Bridge::set_capture_delay(uint32_t frames, uint32_t rate)
@@ -169,8 +115,7 @@ BridgeStatus Bridge::status() const
     st.bridge_name = bridge_name_;
     st.lib_version = akicast_version();
     st.version = kBridgeVersion;
-    st.paired = !token_.empty();
-    st.selected_source = selected_source_;
+    st.inputs = inputs_;
     st.receiver_name = receiver_name_;
     st.receiver_host = receiver_host_;
     st.receiver_port = receiver_port_;
@@ -205,53 +150,54 @@ std::vector<BridgeSource> Bridge::sources() const
     return bridge_capture_sources();
 }
 
-bool Bridge::select_source(const std::string &id, std::string &err)
+bool Bridge::set_input(const std::string &id, const BridgeInputChange &change, std::string &err)
 {
-    const auto available_sources = sources();
-    const auto source = std::find_if(available_sources.begin(), available_sources.end(),
-                                     [&id](const BridgeSource &candidate) {
-                                         return candidate.id == id;
-                                     });
-    if (source == available_sources.end()) {
-        err = "source is unavailable";
+    if (change.gain && (*change.gain < 0 || *change.gain > 100)) {
+        err = "gain must be between 0 and 100";
         return false;
     }
-    bool restart_capture = false;
+    const auto available_sources = sources();
+    const bool available = std::any_of(available_sources.begin(), available_sources.end(),
+                                       [&id](const BridgeSource &source) { return source.id == id; });
     {
         std::lock_guard lock(mu_);
-        selected_source_ = id;
-        const auto gain = source_gains_.find(id);
-        active_source_gain_ = gain == source_gains_.end() ? 100 : gain->second;
-        restart_capture = connected_;
+        const auto find = [this](const std::string &wanted) {
+            return std::find_if(inputs_.begin(), inputs_.end(),
+                                [&wanted](const BridgeInput &input) { return input.id == wanted; });
+        };
+        auto input = find(id);
+        if (input == inputs_.end()) {
+            if (!available) {
+                err = "this input is not connected";
+                return false;
+            }
+            input = find(change.replaces);
+            if (input == inputs_.end())
+                input = inputs_.insert(inputs_.end(), {id});
+            input->id = id;
+        } else if (!change.replaces.empty() && change.replaces != id) {
+            err = "this input is already in the list";
+            return false;
+        }
+        input->temporary = false;
+        input->gain = change.gain.value_or(input->gain);
+        input->enabled = change.enabled.value_or(input->enabled);
+        mixer_.set_gain(id, input->gain);
+        save_inputs();
     }
-    if (restart_capture) {
-        stop_capture();
-        start_capture();
-    }
+    update_captures();
     err.clear();
     return true;
 }
 
-bool Bridge::set_source_gain(const std::string &id, int value, std::string &err)
+void Bridge::remove_input(const std::string &id)
 {
-    const auto available_sources = sources();
-    if (std::none_of(available_sources.begin(), available_sources.end(),
-                     [&id](const BridgeSource &source) { return source.id == id; })) {
-        err = "source is unavailable";
-        return false;
-    }
-    if (value < 0 || value > 100) {
-        err = "gain must be between 0 and 100";
-        return false;
-    }
     {
         std::lock_guard lock(mu_);
-        source_gains_[id] = value;
-        if (selected_source_ == id)
-            active_source_gain_ = value;
+        std::erase_if(inputs_, [&id](const BridgeInput &input) { return input.id == id; });
+        save_inputs();
     }
-    err.clear();
-    return true;
+    update_captures();
 }
 
 std::vector<BridgeReceiver> Bridge::receivers() const
@@ -294,10 +240,12 @@ bool Bridge::connect(const std::string &host, uint16_t port, std::string &err)
         err = "host required";
         return false;
     }
-    if (sources().empty()) {
+    const auto available_sources = sources();
+    if (available_sources.empty()) {
         err = "no capture inputs are available";
         return false;
     }
+    uint64_t session = 0;
     {
         std::lock_guard lock(mu_);
         if (!ctx_) {
@@ -308,6 +256,20 @@ bool Bridge::connect(const std::string &host, uint16_t port, std::string &err)
             err = "already connecting or connected";
             return false;
         }
+        const bool usable = std::any_of(inputs_.begin(), inputs_.end(), [&](const BridgeInput &input) {
+            return input.enabled && std::any_of(available_sources.begin(), available_sources.end(),
+                                                [&input](const BridgeSource &s) { return s.id == input.id; });
+        });
+        const bool wanted = inputs_.empty() || std::any_of(inputs_.begin(), inputs_.end(),
+                                                           [](const BridgeInput &input) { return input.enabled; });
+        const std::string &fallback = available_sources.front().id;
+        if (!usable && wanted && std::none_of(inputs_.begin(), inputs_.end(), [&](const BridgeInput &input) {
+                return input.id == fallback;
+            })) {
+            std::fprintf(stderr, "no chosen input is connected, using %s for now\n", fallback.c_str());
+            inputs_.push_back({fallback, 100, true, true});
+        }
+        session = ++session_;
         phase_ = "connecting";
         error_.clear();
         receiver_host_ = host;
@@ -326,8 +288,17 @@ bool Bridge::connect(const std::string &host, uint16_t port, std::string &err)
         akicast_set_volume(ctx_, volume_);
     }
 
-    std::thread([this, host, port]() {
+    std::thread([this, host, port, session]() {
+        std::lock_guard session_lock(session_mutex_);
+        const auto superseded = [&] {
+            std::lock_guard lock(mu_);
+            return session != session_;
+        };
+        if (superseded())
+            return;
         const int rc = akicast_connect(ctx_, host.c_str(), port);
+        if (superseded())
+            return; // disconnect() is waiting for this thread and cleans up
         if (rc != 0) {
             std::lock_guard lock(mu_);
             phase_ = "error";
@@ -342,7 +313,8 @@ bool Bridge::connect(const std::string &host, uint16_t port, std::string &err)
             phase_ = "streaming";
             error_.clear();
         }
-        start_capture();
+        stop_captures(); // any left from a session the receiver ended
+        update_captures();
     }).detach();
 
     err.clear();
@@ -351,13 +323,25 @@ bool Bridge::connect(const std::string &host, uint16_t port, std::string &err)
 
 void Bridge::disconnect()
 {
+    std::lock_guard disconnect_lock(disconnect_mutex_);
+    bool connecting = false;
+    {
+        std::lock_guard lock(mu_);
+        ++session_;
+        connecting = phase_ == "connecting";
+    }
+    if (connecting && ctx_)
+        akicast_disconnect(ctx_); // aborts the attempt, whose thread then releases session_mutex_
+    std::lock_guard session_lock(session_mutex_);
     connected_ = false;
-    stop_capture();
+    stop_captures();
     if (ctx_)
         akicast_disconnect(ctx_);
     std::lock_guard lock(mu_);
     connected_ = false;
     phase_ = "idle";
+    error_.clear();
+    std::erase_if(inputs_, [](const BridgeInput &input) { return input.temporary; });
     receiver_host_.clear();
     receiver_port_ = 0;
     receiver_name_.clear();
@@ -433,16 +417,13 @@ bool Bridge::set_format(uint32_t sample_rate, uint32_t bits, std::string &err)
     return host.empty() || connect(host, port, err);
 }
 
-void Bridge::push_audio(std::vector<float> &interleaved, uint32_t sample_rate)
+bool Bridge::push_input(const std::string &id, std::vector<float> &interleaved, uint32_t sample_rate)
 {
-    if (!ctx_ || !connected_ || interleaved.empty())
-        return;
-    const int gain = active_source_gain_.load();
-    if (gain != 100) {
-        const float scale = static_cast<float>(gain) / 100.0f;
-        for (float &sample : interleaved)
-            sample *= scale;
-    }
+    return connected_ && mixer_.deliver(id, interleaved, sample_rate);
+}
+
+void Bridge::push_audio(const std::vector<float> &interleaved, uint32_t sample_rate)
+{
     const int result = akicast_push_f32_rate(ctx_, interleaved.data(), interleaved.size() / 2, sample_rate);
     if (result < 0)
         std::fprintf(stderr, "akicast_push_f32_rate failed for %u Hz input: %d\n", sample_rate, result);
@@ -451,13 +432,7 @@ void Bridge::push_audio(std::vector<float> &interleaved, uint32_t sample_rate)
 void Bridge::load_or_init_state()
 {
     ::mkdir(data_dir_.c_str(), 0700);
-    const std::string path = data_dir_ + "/token";
-    std::ifstream in(path);
-    if (in) {
-        std::getline(in, token_);
-        while (!token_.empty() && (token_.back() == '\n' || token_.back() == '\r'))
-            token_.pop_back();
-    }
+    std::remove((data_dir_ + "/token").c_str()); // single shared token used before 0.2.0
 
     uint32_t rate = 0;
     uint16_t bits = 0;
@@ -466,56 +441,75 @@ void Bridge::load_or_init_state()
         sample_rate_ = rate;
         bits_ = bits;
     }
+
+    std::ifstream in(data_dir_ + "/inputs");
+    BridgeInput input;
+    while (in >> input.id >> input.gain >> input.enabled)
+        inputs_.push_back(input);
 }
 
-void Bridge::save_token() const
+/* One "<input> <gain> <enabled>" per line. */
+void Bridge::save_inputs() const
 {
-    ::mkdir(data_dir_.c_str(), 0700);
-    const std::string path = data_dir_ + "/token";
-    std::ofstream out(path, std::ios::trunc);
-    out << token_ << '\n';
+    std::ofstream out(data_dir_ + "/inputs", std::ios::trunc);
+    for (const auto &input : inputs_) {
+        if (!input.temporary)
+            out << input.id << ' ' << input.gain << ' ' << input.enabled << '\n';
+    }
 }
 
-void Bridge::start_capture()
+void Bridge::update_captures()
 {
-    std::string source_id;
+    const auto available_sources = sources();
+    std::lock_guard capture_lock(capture_mutex_);
+    std::vector<BridgeInput> inputs;
     uint32_t rate = 0;
     uint16_t bits = 0;
     {
         std::lock_guard lock(mu_);
-        if (!connected_)
-            return;
-        source_id = selected_source_;
+        if (connected_)
+            inputs = inputs_;
         rate = sample_rate_;
         bits = bits_;
     }
-    const auto available_sources = sources();
-    const auto source = std::find_if(available_sources.begin(), available_sources.end(),
-                                     [&source_id](const BridgeSource &candidate) {
-                                         return candidate.id == source_id;
-                                     });
-    if (source == available_sources.end())
-        return;
+    std::erase_if(inputs, [](const BridgeInput &input) { return !input.enabled; });
 
-    std::lock_guard capture_lock(capture_mutex_);
-    if (!connected_)
-        return;
-    capture_run_ = false;
-    if (capture_thread_.joinable())
-        capture_thread_.join();
-    capture_run_ = true;
-    const std::string device = source->device;
-    capture_thread_ = std::thread([this, device, rate, bits]() {
-        bridge_capture_loop(*this, capture_run_, device, rate, bits);
+    std::erase_if(captures_, [&](const auto &entry) {
+        const bool keep = !entry.second->done && std::any_of(inputs.begin(), inputs.end(), [&](const BridgeInput &input) {
+            return input.id == entry.first;
+        });
+        if (keep)
+            return false;
+        entry.second->run = false;
+        entry.second->thread.join();
+        mixer_.remove(entry.first);
+        return true;
     });
+    for (const auto &input : inputs) {
+        const auto source = std::find_if(available_sources.begin(), available_sources.end(),
+                                         [&input](const BridgeSource &s) { return s.id == input.id; });
+        if (source == available_sources.end() || captures_.contains(input.id))
+            continue;
+        mixer_.add(input.id, input.gain);
+        auto &capture = captures_[input.id] = std::make_unique<Capture>();
+        capture->thread = std::thread([this, c = capture.get(), source = *source, rate, bits] {
+            bridge_capture_loop(*this, c->run, source, rate, bits);
+            c->done = true;
+        });
+    }
 }
 
-void Bridge::stop_capture()
+void Bridge::stop_captures()
 {
     std::lock_guard capture_lock(capture_mutex_);
-    capture_run_ = false;
-    if (capture_thread_.joinable())
-        capture_thread_.join();
+    for (auto &[id, capture] : captures_)
+        capture->run = false;
+    for (auto &[id, capture] : captures_) {
+        capture->thread.join();
+        mixer_.remove(id);
+    }
+    captures_.clear();
+    set_capture_delay(0, 0);
 }
 
 void Bridge::on_event(akicast_ctx *, akicast_event event, int code, const char *message, void *user)
@@ -533,13 +527,11 @@ void Bridge::on_event(akicast_ctx *, akicast_event event, int code, const char *
     case AKICAST_EVENT_DISCONNECTED:
         self->connected_ = false;
         self->phase_ = "idle";
-        self->capture_run_ = false;
         break;
     case AKICAST_EVENT_ERROR:
         self->phase_ = "error";
         self->error_ = message ? message : ("error " + std::to_string(code));
         self->connected_ = false;
-        self->capture_run_ = false;
         break;
     case AKICAST_EVENT_PAIRING_REQUIRED:
         self->error_ = message ? message : "AirPlay pairing required";
